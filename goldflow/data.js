@@ -37,7 +37,7 @@ export async function supabaseBackend(cfg) {
       if (!houseId) return null;
       const last = ok(await db.from('snapshots').select('*').eq('house_id', houseId).order('ts', { ascending: false }).limit(1))[0];
       if (!last) return null;
-      const since = new Date(Date.now() - 7 * 864e5).toISOString();
+      const since = new Date(Date.now() - 14 * 864e5).toISOString();
       const { count } = await db.from('snapshots').select('ts', { count: 'exact', head: true }).eq('house_id', houseId).gte('ts', since);
       return { ...last, historyHours: count || 0 };
     },
