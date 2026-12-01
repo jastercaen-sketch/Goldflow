@@ -5,6 +5,10 @@ export const DEFAULT_SETTINGS = {
   ah_cut: 0.05, deposit_pct: 0.15, relists: 1.5, undercut: 0.01,
   hold_days: 3, min_profit: 20000, min_roi: 0.15, claim_hours: 6,
 };
+// Flip rules (from how TSM sniper/shopping setups and flipping guides judge a deal):
+// only buy at <= 75% of market value, earn at least 30% after fees, never buy more than ~2 days of real sales
+// or more than half the usual supply, and skip green gear (random "of the X" suffixes share one price).
+export const FLIP = { maxBuyPct: 0.75, minRoi: 0.30, sellDays: 2, maxSupplyShare: 0.5, minSnapshots: 24, failedPosts: 0.5 };
 
 export function normSettings(s = {}) {
   const o = { ...DEFAULT_SETTINGS };
@@ -62,7 +66,7 @@ export function confidence({ stats, item, qty, ref, floorAfter, firstPrice }, s)
   c += 25 * Math.min(1, snaps / 48);
   if (snaps < 12) tags.push('little history');
 
-  const spd = stats?.sold_per_day7 == null ? null : Number(stats.sold_per_day7);
+  const spd = salesPerDay(stats);
   if (spd == null) c += 30 * 0.3;
   else c += 30 * Math.min(1, (spd * s.hold_days) / Math.max(1, qty));
   if (spd != null && spd * s.hold_days < qty) tags.push('slow seller');
@@ -90,8 +94,8 @@ export function confidence({ stats, item, qty, ref, floorAfter, firstPrice }, s)
 
 export function verdictFor(profit, roi, conf, s) {
   if (profit < s.min_profit || roi < s.min_roi) return null;
-  if (conf >= 65) return 'buy';
-  if (conf >= 45) return 'consider';
+  if (conf >= 70) return 'buy';
+  if (conf >= 50) return 'consider';
   return 'wait';
 }
 export const VERDICT_TEXT = {
@@ -101,43 +105,67 @@ export const VERDICT_TEXT = {
 };
 
 // ---------- flip plan ----------
+// Market value: the 7-day median of the hourly 10th-percentile price (what the cheap end of the market
+// usually costs, like TSM's market value), falling back to the 7-day median floor.
+export function marketValue(st) {
+  return pos(st?.med7_p10) ?? pos(st?.med7_min);
+}
+// Real sales per day. Listings that vanish include cancels and reposts, so never believe more than
+// half the usual supply sells in a day.
+export function salesPerDay(st) {
+  const spd = st?.sold_per_day7 == null ? null : Number(st.sold_per_day7);
+  if (spd == null) return null;
+  const aq = Number(st?.avg_qty7) || 0;
+  return aq > 0 ? Math.min(spd, aq * FLIP.maxSupplyShare) : spd;
+}
+const RANDOM_SUFFIX_GEAR = (item) => GEAR.test(item?.item_class || '') && !/^(RARE|EPIC|LEGENDARY)$/.test(item?.quality || '');
+
 // ladder: current listings for one item, any order: [{unit_price, quantity}]
 export function planFlip(ladder, stats, item, settings) {
   const s = normSettings(settings);
-  const ref = referencePrice(stats);
-  if (!ref || !ladder?.length) return null;
+  const mv = marketValue(stats);
+  if (!mv || !ladder?.length) return null;
+  if ((Number(stats?.snapshots7) || 0) < FLIP.minSnapshots) return null; // under a day of history
+  if (RANDOM_SUFFIX_GEAR(item)) return null;
   const L = [...ladder].filter((x) => x.unit_price > 0 && x.quantity > 0).sort((a, b) => a.unit_price - b.unit_price);
-  if (!L.length) return null;
-  const dep = depositPerUnit(item, s);
-  const spd = stats?.sold_per_day7 == null ? null : Number(stats.sold_per_day7);
-  const cap = spd == null ? null : Math.max(1, spd * s.hold_days);
+  const maxBuy = mv * FLIP.maxBuyPct;
+  if (!L.length || L[0].unit_price > maxBuy) return null; // nothing cheap enough
+  const dep = Math.round((Number(item?.sell_price) || 0) * DEPOSIT_24H * FLIP.failedPosts);
+  const spd = salesPerDay(stats);
+  const aq = Number(stats?.avg_qty7) || 0;
+  let cap = spd == null ? null : spd * FLIP.sellDays;
+  if (aq > 0) cap = Math.min(cap ?? Infinity, aq * FLIP.maxSupplyShare);
+  if (cap != null) cap = Math.max(1, Math.floor(cap));
 
   let qty = 0, cost = 0, best = null;
-  for (let k = 0; k < L.length; k++) {
+  for (let k = 0; k < L.length && L[k].unit_price <= maxBuy; k++) {
     const l = L[k];
-    if (cap != null && k > 0 && qty + l.quantity > cap) break; // don't buy more than you can sell in hold_days
-    qty += l.quantity; cost += l.unit_price * l.quantity;
-    const floorAfter = k + 1 < L.length ? L[k + 1].unit_price : Infinity;
-    const sellPrice = Math.floor(Math.min(ref, floorAfter) * (1 - s.undercut));
-    const revenue = Math.floor(qty * sellPrice * (1 - s.ah_cut)) - qty * dep;
-    const profit = revenue - cost;
-    if (!best || profit > best.profit) {
-      best = { listings: k + 1, qty, cost, maxPrice: l.unit_price, sellPrice, revenue, profit, floorAfter };
+    let take = l.quantity;
+    if (cap != null && qty + take > cap) {
+      if (k > 0) break; // don't buy more than sells in ~2 days
+      take = l.quantity;  // a single listing must be bought whole; judged below
     }
-    // listings priced above what we could ever net per unit can't be profitable
-    if (k + 1 < L.length && L[k + 1].unit_price >= ref * (1 - s.undercut) * (1 - s.ah_cut) - dep) break;
+    qty += take; cost += l.unit_price * take;
+    const floorAfter = k + 1 < L.length ? L[k + 1].unit_price : Infinity;
+    const sellPrice = Math.floor(Math.min(mv, floorAfter) * (1 - s.undercut));
+    // units beyond what sells in ~2 days are valued at nothing: you would be stuck with them
+    const sellable = cap == null ? qty : Math.min(qty, cap);
+    const revenue = Math.floor(sellable * sellPrice * (1 - s.ah_cut)) - sellable * dep;
+    const profit = revenue - cost;
+    if (!best || profit > best.profit) best = { listings: k + 1, qty, cost, maxPrice: l.unit_price, sellPrice, revenue, profit, floorAfter };
   }
   if (!best || best.profit <= 0) return null;
   const roi = best.profit / Math.max(1, best.cost);
-  const conf = confidence({ stats, item, qty: best.qty, ref, floorAfter: best.floorAfter, firstPrice: L[0].unit_price }, s);
+  if (roi < FLIP.minRoi) return null;
+  const conf = confidence({ stats, item, qty: best.qty, ref: mv, floorAfter: best.floorAfter, firstPrice: L[0].unit_price }, s);
   return {
     kind: 'flip', ...best,
     floorAfter: isFinite(best.floorAfter) ? best.floorAfter : null,
-    avgPrice: Math.round(best.cost / best.qty), ref, depositPerUnit: dep,
+    avgPrice: Math.round(best.cost / best.qty), ref: mv, depositPerUnit: dep,
     roi, confidence: conf.score, tags: conf.tags,
     soldPerDay: spd, daysToSell: spd ? best.qty / spd : null,
-    discount: 1 - L[0].unit_price / ref,
-    verdict: verdictFor(best.profit, roi, conf.score, s),
+    discount: 1 - best.cost / best.qty / mv,
+    verdict: verdictFor(best.profit, roi, conf.score, { ...s, min_roi: Math.max(s.min_roi, FLIP.minRoi) }),
   };
 }
 
@@ -244,10 +272,10 @@ export function fitBudget(plan, budget, settings) {
     daysToSell: plan.soldPerDay ? (outs ?? qty) / plan.soldPerDay : null, buys: buys.slice(0, k), trimmed: true,
   };
 }
-// With a small purse, a deal is worth showing if it earns at least min_roi of the budget (never less than 5s).
+// With a small purse, a deal is worth showing if it earns at least min_roi of the budget (never less than 20s).
 export function budgetMinProfit(budget, settings) {
   const s = normSettings(settings);
-  return budget ? Math.min(s.min_profit, Math.max(500, Math.round(budget * s.min_roi))) : s.min_profit;
+  return budget ? Math.min(s.min_profit, Math.max(2000, Math.round(budget * s.min_roi))) : s.min_profit;
 }
 
 // ---------- my bags ----------
