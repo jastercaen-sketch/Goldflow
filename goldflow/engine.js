@@ -8,7 +8,9 @@ export const DEFAULT_SETTINGS = {
 // Flip rules (from how TSM sniper/shopping setups and flipping guides judge a deal):
 // only buy at <= 75% of market value, earn at least 30% after fees, never buy more than ~2 days of real sales
 // or more than half the usual supply, and skip green gear (random "of the X" suffixes share one price).
-export const FLIP = { maxBuyPct: 0.75, minRoi: 0.30, sellDays: 2, maxSupplyShare: 0.5, minSnapshots: 24, failedPosts: 0.5 };
+export const FLIP = { maxBuyPct: 0.75, minRoi: 0.30, sellDays: 2, maxSupplyShare: 0.5, minSnapshots: 24, failedPosts: 0.5, maxUnits: 20 };
+// Never plan more than this many items in one deal: little risk, little handling. Listings are bought whole,
+// so a single listing bigger than this is never a deal.
 
 export function normSettings(s = {}) {
   const o = { ...DEFAULT_SETTINGS };
@@ -141,6 +143,7 @@ export function planFlip(ladder, stats, item, settings) {
   for (let k = 0; k < L.length && L[k].unit_price <= maxBuy; k++) {
     const l = L[k];
     let take = l.quantity;
+    if (qty + take > FLIP.maxUnits) break; // at most 20 items per deal
     if (cap != null && qty + take > cap) {
       if (k > 0) break; // don't buy more than sells in ~2 days
       take = l.quantity;  // a single listing must be bought whole; judged below
@@ -174,7 +177,11 @@ export function planVendorFlip(ladder, item, settings) {
   const s = normSettings(settings);
   const v = Number(item?.sell_price) || 0;
   if (!v || !ladder?.length) return null;
-  const L = ladder.filter((x) => x.unit_price > 0 && x.unit_price < v).sort((a, b) => a.unit_price - b.unit_price);
+  const L = [];
+  for (const x of ladder.filter((y) => y.unit_price > 0 && y.unit_price < v).sort((a, b) => a.unit_price - b.unit_price)) {
+    if (L.reduce((a, y) => a + y.quantity, 0) + x.quantity > FLIP.maxUnits) break; // at most 20 items per deal
+    L.push(x);
+  }
   if (!L.length) return null;
   const qty = L.reduce((a, x) => a + x.quantity, 0);
   const cost = L.reduce((a, x) => a + x.unit_price * x.quantity, 0);
@@ -218,6 +225,7 @@ export function planConversion(srcLadder, dstLadder, dstStats, dstItem, conv, se
   for (let k = 0; k < L.length; k++) {
     const l = L[k];
     if (l.unit_price >= breakEven) break;
+    if (qty + l.quantity > FLIP.maxUnits) break; // at most 20 items per deal
     const outs = Math.floor((qty + l.quantity) / conv.inQty) * conv.outQty;
     if (cap != null && k > 0 && outs > cap) break;
     qty += l.quantity; cost += l.unit_price * l.quantity;
@@ -239,6 +247,14 @@ export function planConversion(srcLadder, dstLadder, dstStats, dstItem, conv, se
     discount: 1 - (L[0].unit_price * conv.inQty) / conv.outQty / ref,
     verdict: verdictFor(best.profit, roi, conf.score, s),
   };
+}
+
+// ---------- standout deals ----------
+// A star: a confident "buy" bought at well under market value with a big return.
+export function isStar(plan, verdict) {
+  if (!plan || verdict !== 'buy') return false;
+  if (plan.kind === 'vendor') return plan.roi >= 0.5;
+  return (plan.confidence ?? 0) >= 80 && plan.roi >= 0.5 && (plan.discount ?? 0) >= 0.35;
 }
 
 // ---------- budget ----------
