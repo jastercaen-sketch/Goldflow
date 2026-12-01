@@ -7,7 +7,7 @@ import {
 
 need('BLIZZARD_CLIENT_ID', 'BLIZZARD_CLIENT_SECRET', 'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY');
 const MAX_NEW_ITEMS = Number(env.MAX_NEW_ITEMS || 600);
-const MAX_DEALS = Number(env.MAX_DEALS || 1000);
+const MAX_DEALS = Number(env.MAX_DEALS || 60); // less is more: only the best flips are kept
 
 const [settingsRow] = await sb('settings?id=eq.1&select=*');
 const settings = normSettings(settingsRow);
@@ -83,12 +83,13 @@ const deals = [];
 const now = new Date().toISOString();
 for (const [itemId, ladder] of ladders) {
   const item = meta.get(itemId) || {};
+  if (!item.name) continue; // can't search for an item without a name in-game
   const st = stats.get(itemId);
   ladder.sort((a, b) => a.unit_price - b.unit_price);
-  // store deals from 5s profit up; the website applies each player's own minimum and budget
-  const loose = { ...settings, min_profit: 500 };
+  // store deals from 20s profit up; the website applies each player's own minimum and budget
+  const loose = { ...settings, min_profit: 2000 };
   for (const plan of [planFlip(ladder, st, item, loose), planVendorFlip(ladder, item, loose)]) {
-    if (!plan || !plan.verdict) continue;
+    if (!plan || !plan.verdict || plan.verdict === 'wait') continue;
     plan.buys = ladder.filter((l) => l.unit_price <= plan.maxPrice).slice(0, plan.listings).slice(0, 25);
     deals.push({
       house_id: houseId, item_id: itemId, computed_at: now, kind: plan.kind,
@@ -101,7 +102,7 @@ for (const [itemId, ladder] of ladders) {
 for (const cv of CONVERSIONS) {
   const src = ladders.get(cv.from); if (!src) continue;
   const plan = planConversion(src, ladders.get(cv.to), stats.get(cv.to), meta.get(cv.to) || {}, cv, { ...settings, min_profit: 500 });
-  if (!plan || !plan.verdict) continue;
+  if (!plan || !plan.verdict || plan.verdict === 'wait') continue;
   plan.buys = src.filter((l) => l.unit_price <= plan.maxPrice).slice(0, plan.listings).slice(0, 25);
   deals.push({
     house_id: houseId, item_id: cv.from, computed_at: now, kind: 'convert',
