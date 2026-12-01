@@ -1,7 +1,7 @@
 // Goldflow front end. Plain ES modules, no build step.
 import {
   planFlip, craftQuote, ledger, ladderCost, referencePrice, normSettings, splitMoney, parseMoney, fmtMoney, VERDICT_TEXT,
-  fitBudget, budgetMinProfit, verdictFor, breakEven,
+  fitBudget, budgetMinProfit, verdictFor, breakEven, isStar, FLIP,
 } from './engine.js';
 import { supabaseBackend, demoBackend } from './data.js';
 
@@ -40,7 +40,7 @@ const S = {
   api: null, me: null, members: [], settings: {}, status: null, deals: [], market: new Map(), ladders: new Map(),
   claims: [], watch: [], bags: [], tx: [], recipes: [], route: 'hearth',
   ui: {
-    deals: { q: '', verdict: 'all', kind: 'all', minConf: 0, hideClaimed: false, cls: 'all', sort: 'score' },
+    deals: { q: '', verdict: 'all', kind: 'all', minConf: 0, hideClaimed: false, starOnly: false, cls: 'all', sort: 'score' },
     craft: { prof: 'all', q: '', verifiedOnly: false, open: null, crafts: 5, sort: 'profit' },
     ledger: { who: 'all' },
     market: { q: '', results: null },
@@ -60,9 +60,9 @@ function myDeals() {
   const s = set(); const b = S.budget || null; const minP = budgetMinProfit(b, s);
   return S.deals.map((d) => {
     const p = fitBudget(d.plan, b, s);
-    if (!p) return null;
+    if (!p || p.qty > FLIP.maxUnits) return null; // at most 20 items per deal
     const v = d.kind === 'vendor' ? (p.profit >= minP / 4 ? 'buy' : null) : verdictFor(p.profit, p.roi, d.confidence, { ...s, min_profit: minP });
-    return v ? { ...d, plan: p, profit: p.profit, roi: p.roi, verdict: v } : null;
+    return v ? { ...d, plan: p, profit: p.profit, roi: p.roi, verdict: v, star: isStar(p, v) } : null;
   }).filter(Boolean);
 }
 const saveBudget = debounce((c) => S.api.updateMe(S.me.user_id, { budget: c }).catch(() => {}), 600);
@@ -136,14 +136,15 @@ function shell() {
 // How much price history there is, over the rolling 7-day window the prices are judged on.
 // red: under 1 day, yellow: 1-3 days, green: 3+ days (full at 7)
 function historyMeter(hours, { label = 'Price history', compact = false } = {}) {
-  const h = Math.max(0, Math.min(168, Number(hours) || 0));
+  const H = 336; // 14 days of hourly scans
+  const h = Math.max(0, Math.min(H, Number(hours) || 0));
   const lvl = h >= 72 ? 'good' : h >= 24 ? 'ok' : 'low';
-  const amount = h < 24 ? `${h} hour${h === 1 ? '' : 's'}` : `${(h / 24).toFixed(h >= 168 ? 0 : 1)} days`;
-  const note = { low: 'too little to trust deals yet', ok: 'deals usable, still settling', good: h >= 168 ? 'full week' : 'reliable' }[lvl];
-  return `<div class="meter ${lvl} ${compact ? 'compact' : ''}" role="meter" aria-valuemin="0" aria-valuemax="168" aria-valuenow="${h}" aria-label="${esc(label)}: ${amount} of 7 days">
+  const amount = h < 24 ? `${h} hour${h === 1 ? '' : 's'}` : `${(h / 24).toFixed(h >= H || h % 24 === 0 ? 0 : 1)} days`;
+  const note = { low: 'too little to trust deals yet', ok: 'deals usable, still settling', good: h >= H ? 'full two weeks' : 'reliable' }[lvl];
+  return `<div class="meter ${lvl} ${compact ? 'compact' : ''}" role="meter" aria-valuemin="0" aria-valuemax="${H}" aria-valuenow="${h}" aria-label="${esc(label)}: ${amount} of 14 days">
     <span class="meter-label">${esc(label)}</span>
-    <span class="meter-bar"><i style="width:${(h / 168) * 100}%"></i><b style="left:${(24 / 168) * 100}%"></b><b style="left:${(72 / 168) * 100}%"></b></span>
-    <span class="meter-text"><strong>${amount}</strong> of 7 days, ${note}</span></div>`;
+    <span class="meter-bar"><i style="width:${(h / H) * 100}%"></i><b style="left:${(24 / H) * 100}%"></b><b style="left:${(72 / H) * 100}%"></b></span>
+    <span class="meter-text"><strong>${amount}</strong> of 14 days, ${note}</span></div>`;
 }
 
 // The scanner runs at :35 every hour and is done about a minute later.
@@ -182,7 +183,7 @@ const VIEWS = {};
 
 VIEWS.hearth = () => {
   const s = set();
-  const top = myDeals().filter((d) => d.verdict === 'buy' && !claimFor(d.item_id)).sort((a, b) => b.profit * b.confidence - a.profit * a.confidence).slice(0, 6);
+  const top = myDeals().filter((d) => d.verdict === 'buy' && !claimFor(d.item_id)).sort((a, b) => (b.star - a.star) || (b.profit * b.confidence - a.profit * a.confidence)).slice(0, 6);
   const L = ledger(S.tx);
   const users = S.members.map((m) => ({ m, u: L[m.user_id] || { realized: 0, events: [], items: {} } }));
   const week = (u) => u.events.filter((e) => Date.now() - new Date(e.at) < 7 * 864e5).reduce((a, e) => a + e.delta, 0);
@@ -197,7 +198,7 @@ VIEWS.hearth = () => {
       <h3>What is worth buying<small>${S.budget ? `Unclaimed deals that fit your ${esc(fmtMoney(S.budget))}` : 'Unclaimed deals with a credible resale price and buyers'}</small></h3>
       ${top.length ? top.map((d) => {
         const m = info(d.item_id);
-        return `<div class="mini">${icon(m)}<div class="grow"><a href="#" class="iname q-${m.quality || 'COMMON'}" data-act="item" data-id="${d.item_id}">${esc(itemName(m))}</a>
+        return `<div class="mini">${icon(m)}<div class="grow">${d.star ? '<span class="star" title="Top deal">★</span> ' : ''}<a href="#" class="iname q-${m.quality || 'COMMON'}" data-act="item" data-id="${d.item_id}">${esc(itemName(m))}</a>
           <div class="sub"><span class="kind k-${d.kind}">${KIND_LABEL[d.kind] || d.kind}</span> ${d.kind === 'convert' ? `Buy ${num(d.plan.qty)} up to ${money(d.plan.maxPrice)}, ${d.plan.convert.verb} into ${num(d.plan.outs)} ${esc(d.plan.convert.toName)}, list at ${money(d.plan.sellPrice)}` : `Buy ${num(d.plan.qty)} up to ${money(d.plan.maxPrice)} each, list at ${money(d.plan.sellPrice)}`}</div></div>
           <div style="text-align:right">${money(d.profit, { sign: true, tone: true })}<div class="sub">${pct(d.roi)} ROI</div></div>
           <button class="btn small" data-act="claim" data-id="${d.item_id}" data-kind="${d.kind}">Claim</button></div>`;
@@ -273,6 +274,7 @@ VIEWS.deals = () => {
     if (d.confidence < f.minConf) return false;
     if (f.cls !== 'all' && m.item_class !== f.cls) return false;
     if (f.hideClaimed && claimFor(d.item_id)) return false;
+    if (f.starOnly && !d.star) return false;
     return true;
   });
   const key = {
@@ -296,6 +298,7 @@ VIEWS.deals = () => {
     <label class="f">Category<select data-filter="deals.cls"><option value="all">All</option>${classes.map((c) => `<option ${f.cls === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
     <label class="f">Confidence at least ${f.minConf}<input type="range" min="0" max="90" step="5" value="${f.minConf}" data-filter="deals.minConf"></label>
     <label class="chk"><input type="checkbox" data-filter="deals.hideClaimed" ${f.hideClaimed ? 'checked' : ''}> Hide claimed</label>
+    <label class="chk"><input type="checkbox" data-filter="deals.starOnly" ${f.starOnly ? 'checked' : ''}> Only <span class="star">★</span> top deals</label>
   </div>
   ${rows.length ? `<div class="tablewrap"><table class="t">
     <thead><tr><th>Item</th><th>Verdict</th><th>Buy plan</th><th class="num">${sortBtn('cost', 'Cost')}</th><th class="num">${sortBtn('list', 'List at')}</th><th class="num">${sortBtn('profit', 'Net profit')}</th><th class="num">${sortBtn('roi', 'ROI')}</th><th>${sortBtn('confidence', 'Confidence')}</th><th class="num">${sortBtn('spd', 'Sold/day')}</th><th></th></tr></thead>
@@ -304,6 +307,7 @@ VIEWS.deals = () => {
   <p class="kbd" style="margin-top:14px">Net profit already subtracts the ${pct(set().ah_cut)} AH cut and expected deposits. Sort: ${sortBtn('score', 'best overall')}</p>`;
 };
 
+const STAR = '<div class="topdeal" title="Top deal: confident, bought at least 35% under market value, 50%+ return"><span class="star">★</span> Top deal</div>';
 const KIND_LABEL = { flip: 'AH flip', vendor: 'Vendor flip', convert: 'Combine/split' };
 function convertNote(p) {
   const c = p.convert;
@@ -316,7 +320,7 @@ function dealRow(d) {
   const watching = S.watch.some((w) => w.item_id === d.item_id);
   return `<tr class="${c ? 'claimed' : ''}">
     <td>${item(m, { sub: `<span class="kind k-${d.kind}">${KIND_LABEL[d.kind] || d.kind}</span> ${esc(m.item_class || '')}` })}${claimNote(c)}</td>
-    <td>${seal(d.verdict, d.kind)}${d.verdict === 'wait' ? '<div class="faint" style="font-size:13px;margin-top:3px">High margin, low confidence</div>' : ''}</td>
+    <td>${seal(d.verdict, d.kind)}${d.star ? STAR : ''}${d.verdict === 'wait' ? '<div class="faint" style="font-size:13px;margin-top:3px">High margin, low confidence</div>' : ''}</td>
     <td>Buy <b>${num(p.qty)}</b> from ${p.listings} listing${p.listings > 1 ? 's' : ''},<br>up to ${money(p.maxPrice)} each${d.kind === 'convert' ? convertNote(p) : ''}${p.trimmed ? '<div class="tags"><span class="tag">cut to fit your budget</span></div>' : ''}${tags(p.tags)}</td>
     <td class="num">${money(p.cost)}</td>
     <td class="num">${money(p.sellPrice)}<div class="faint" style="font-size:13px">${d.kind === 'vendor' ? 'to a vendor' : d.kind === 'convert' ? `per ${esc(p.convert.toName)}, typical ${fmtMoney(p.ref)}` : `typical ${fmtMoney(p.ref)}`}</div></td>
