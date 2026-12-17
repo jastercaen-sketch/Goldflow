@@ -1,7 +1,7 @@
 // Goldflow front end. Plain ES modules, no build step.
 import {
   planFlip, craftQuote, ledger, ladderCost, referencePrice, normSettings, splitMoney, parseMoney, fmtMoney, VERDICT_TEXT,
-  fitBudget, budgetMinProfit, verdictFor, breakEven, isStar, FLIP,
+  fitBudget, budgetMinProfit, verdictFor, breakEven, isStar, FLIP, vendorPriceReal,
 } from './engine.js';
 import { supabaseBackend, demoBackend } from './data.js';
 
@@ -61,6 +61,7 @@ function myDeals() {
   return S.deals.map((d) => {
     const p = fitBudget(d.plan, b, s);
     if (!p || p.qty > FLIP.maxUnits) return null; // at most 20 items per deal
+    if (d.kind === 'vendor' && !vendorPriceReal(info(d.item_id), p.sellPrice)) return null; // vendor price in item data is wrong
     const v = d.kind === 'vendor' ? (p.profit >= minP / 4 ? 'buy' : null) : verdictFor(p.profit, p.roi, d.confidence, { ...s, min_profit: minP });
     return v ? { ...d, plan: p, profit: p.profit, roi: p.roi, verdict: v, star: isStar(p, v) } : null;
   }).filter(Boolean);
