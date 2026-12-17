@@ -173,10 +173,20 @@ export function planFlip(ladder, stats, item, settings) {
 }
 
 // Listings below the vendor sell price: buy and sell to any vendor, no risk.
-export function planVendorFlip(ladder, item, settings) {
+// A real vendor price works as a floor: nobody keeps listing far below it, because a merchant pays more.
+// If the market has sat well under it for a day or more, the vendor price in Blizzard's item data is wrong
+// (the merchant won't actually pay it), so a vendor flip on it is no deal.
+export function vendorPriceReal(stats, vendorPrice) {
+  const mv = marketValue(stats);
+  if (!mv || (Number(stats?.snapshots7) || 0) < FLIP.minSnapshots) return true;
+  return mv >= vendorPrice * 0.9;
+}
+
+export function planVendorFlip(ladder, item, settings, stats) {
   const s = normSettings(settings);
   const v = Number(item?.sell_price) || 0;
   if (!v || !ladder?.length) return null;
+  if (!vendorPriceReal(stats, v)) return null;
   const L = [];
   for (const x of ladder.filter((y) => y.unit_price > 0 && y.unit_price < v).sort((a, b) => a.unit_price - b.unit_price)) {
     if (L.reduce((a, y) => a + y.quantity, 0) + x.quantity > FLIP.maxUnits) break; // at most 20 items per deal
