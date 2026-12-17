@@ -88,7 +88,7 @@ for (const [itemId, ladder] of ladders) {
   ladder.sort((a, b) => a.unit_price - b.unit_price);
   // store deals from 20s profit up; the website applies each player's own minimum and budget
   const loose = { ...settings, min_profit: 2000 };
-  for (const plan of [planFlip(ladder, st, item, loose), planVendorFlip(ladder, item, loose)]) {
+  for (const plan of [planFlip(ladder, st, item, loose), planVendorFlip(ladder, item, loose, st)]) {
     if (!plan || !plan.verdict || plan.verdict === 'wait') continue;
     plan.buys = ladder.filter((l) => l.unit_price <= plan.maxPrice).slice(0, plan.listings).slice(0, 25);
     deals.push({
